@@ -3,12 +3,15 @@ Moka: 2p 트랙 에이전트 (전남대학교 강화학습 기말 과제).
 
 조교님이 제공한 PPO 체크포인트(training/checkpoints/ppo_baseline_2p.pt)에서 출발해,
 training/train_moka.py로 여러 상대(자기 자신, 과거 버전, 학생 대역 에이전트, 규칙 봇,
-SearchLite)를 섞어 이어서 학습한 정책·가치 신경망(Moka v8)을 씁니다.
+SearchLite)를 섞어 이어서 학습한 정책·가치 신경망 두 개를 함께 씁니다.
+- n0: Moka v8 (학습률 1e-5, 1200만 스텝)
+- n1: v8에서 학습률 2e-5로 600만 스텝 더 학습한 것 (실험 15)
+같은 국면을 두 신경망에 넣고, 정책은 log 확률의 평균, 가치는 평균을 씁니다 (실험 S4).
 학습 과정과 측정 결과는 docs/experiments/ 에 있습니다.
 
 두는 방식: 학습한 신경망을 짧은 탐색 안에서 씁니다.
 - 내 차례 마디는 정책 확률 상위 3개, 상대 차례 마디는 (상대 입장에서 본) 정책 상위 3개만 펼칩니다.
-- 마디 값은 가치 신경망(내 입장). 내 차례는 가장 좋은 값, 상대 차례는 가장 나쁜 값을 고릅니다.
+- 마디 값은 가치(내 입장). 내 차례는 가장 좋은 값, 상대 차례는 가장 나쁜 값을 고릅니다.
   상대가 우리 정책대로 둔다고 가정하지 않고, 그럴듯한 수 중 가장 나쁜 경우를 봅니다.
 - 3수 앞까지 한 층씩 묶어서 계산하고, 시간(30 ms)이 넘치면 끝까지 계산한 층의 결론을 씁니다.
 - 탐색 결과가 정책 1순위보다 0.05 이상 좋을 때만 수를 바꿉니다. 1순위 확률이 0.95 이상이면 탐색하지 않습니다.
@@ -16,8 +19,9 @@ SearchLite)를 섞어 이어서 학습한 정책·가치 신경망(Moka v8)을 �
 규칙 확인:
 - 시뮬레이션은 forward model의 clone()에서만 합니다. clone()이 숨겨진 농장 순서를 섞어 주므로
   실제 순서를 읽지 않고, 실제 게임 상태도 바꾸지 않습니다.
-- weights.pt 하나를 이 파일 위치 기준으로, 처음 만들 때 한 번만 읽습니다. 모듈 변수에 두는 것은
-  그 신경망뿐이고 게임 중에 바뀌지 않습니다. 탐색 나무는 수마다 버리며, 게임 사이에 넘기는 정보는 없습니다.
+- weights.pt 하나(두 신경망을 이름 앞머리 n0., n1.로 나눠 담은 state_dict)를 이 파일 위치 기준으로,
+  처음 만들 때 한 번만 읽습니다. 모듈 변수에 두는 것은 그 두 신경망뿐이고 게임 중에 바뀌지 않습니다.
+  탐색 나무는 수마다 버리며, 게임 사이에 넘기는 정보는 없습니다.
 - 탐색하는 동안만 Python의 순환 참조 정리(gc)를 멈추고 끝나면 바로 되돌립니다 (복사본을 많이 만들 때
   가끔 생기는 긴 정리 때문에 시간 제한을 넘기지 않도록). 스레드 수는 바꾸지 않습니다.
 - 네트워크, 하위 프로세스, 파일 쓰기를 쓰지 않습니다.
@@ -36,23 +40,27 @@ from puerto_rico.observation import egocentric_view
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEIGHTS = os.path.join(HERE, "weights.pt")
 
-_NET = None
+_NETS = None
 
 
 def _net():
-    global _NET
-    if _NET is None:
-        ckpt = torch.load(WEIGHTS, map_location="cpu")
-        state = ckpt["model_state"] if "model_state" in ckpt else ckpt
-        net = PpoNetwork(obs_dim=int(state["embed.0.weight"].shape[1]))
-        net.load_state_dict(state)
-        net.eval()
-        with torch.no_grad():
-            f = net._shared_features(torch.zeros(4, net.embed[0].in_features))
-            net.actor_head(f)
-            net.critic_head(f)
-        _NET = net
-    return _NET
+    # weights.pt 하나에 신경망 두 개 (n0. = v8, n1. = 실험 15)가 이름 앞머리로 나뉘어 들어 있음.
+    global _NETS
+    if _NETS is None:
+        state = torch.load(WEIGHTS, map_location="cpu")
+        nets = []
+        for tag in ("n0.", "n1."):
+            sub = {k[len(tag):]: v for k, v in state.items() if k.startswith(tag)}
+            net = PpoNetwork(obs_dim=int(sub["embed.0.weight"].shape[1]))
+            net.load_state_dict(sub)
+            net.eval()
+            with torch.no_grad():
+                f = net._shared_features(torch.zeros(4, net.embed[0].in_features))
+                net.actor_head(f)
+                net.critic_head(f)
+            nets.append(net)
+        _NETS = nets
+    return _NETS
 
 
 class _TimeUp(Exception):
@@ -78,11 +86,16 @@ class Moka(Agent):
         self.fm = forward_model
 
     def _eval(self, obs_list):
+        # 두 신경망의 정책은 log 확률을 평균, 가치는 평균.
         x = torch.as_tensor(np.stack(obs_list), dtype=torch.float32)
+        lps, vs = [], []
         with torch.no_grad():
-            f = self.net._shared_features(x)
-            logits = self.net.actor_head(f).numpy()
-            values = self.net.critic_head(f)[:, 0].numpy()
+            for net in self.net:
+                f = net._shared_features(x)
+                lps.append(torch.log_softmax(net.actor_head(f), dim=-1))
+                vs.append(net.critic_head(f)[:, 0])
+        logits = (sum(lps) / len(lps)).numpy()
+        values = (sum(vs) / len(vs)).numpy()
         return logits, values
 
     def act(self, observation, action_mask):
