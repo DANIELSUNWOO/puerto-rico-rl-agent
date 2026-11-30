@@ -1,32 +1,36 @@
-# Moka — a Puerto Rico agent trained with PPO
+# Moka — a Puerto Rico agent: PPO networks inside a short search
 
 Moka is my entry for the final project of the Reinforcement Learning course at Chonnam National University (fall 2026): a 2-player agent for the board game *Puerto Rico*. Everyone in the class submits an agent, and the agents play each other to decide the ranking.
 
-> **Status (Nov 23, 2026):** the current version is **Moka v8**, and training is finished (experiment 14 was the last one). Class ladders run on Nov 19, 24, 26 and 28, and the final code is due Nov 29. In the first class ladder (Nov 19, Moka v6) Moka placed 3rd of 17.
+> **Status (Nov 30, 2026):** the final code was submitted on Nov 29. The submitted agent (internally **MokaE**) averages two PPO networks trained for this project and uses them inside a three-move search. Class ladders: 3rd of 17 (Nov 19), 5th of 18 (Nov 24), 10th of 19 (Nov 26), 11th of 19 (Nov 28). The first three ladders ran the same version (v6, see below); the last one ran the search version.
 
-The game engine, the competition rules, the baseline bots and a starting PPO checkpoint come from the TA's repository (the original README is kept below). What I did on top of it: designed the training, changed the training script, and ran and measured the experiments. Every experiment has its own note in [docs/experiments](docs/experiments/README.md) (in Korean), and [docs/ai-usage-log.md](docs/ai-usage-log.md) (in Korean) describes how I worked with an AI assistant (Claude) along the way.
+The game engine, the competition rules, the baseline bots and a starting PPO checkpoint come from the TA's repository (the original README is kept below). What I did on top of it: designed the training and the search, changed the training script, and ran and measured the experiments. Every experiment has its own note in [docs/experiments](docs/experiments/README.md) (in Korean), and [docs/ai-usage-log.md](docs/ai-usage-log.md) (in Korean) describes how I worked with an AI assistant (Claude) along the way.
 
 ## How it plays
 
-At every decision Moka feeds the (egocentric) observation to its policy network and plays the most probable legal move. There is no search inside `act()`; a move takes about 1 ms on one CPU thread (limit: 100 ms). Everything Moka knows comes from training.
+1. The observation goes through two policy-value networks: Moka v8 and a copy of v8 trained 6M steps more at a higher learning rate (experiment 15). Their log-probabilities and their values are averaged.
+2. If one move has probability ≥ 0.95, Moka plays it. Otherwise it searches three decisions ahead: at its own turns it expands the policy's top 3 moves, at the opponent's turns the opponent's top 3 moves (seen from the opponent's side), and scores the leaves with the averaged value. Its own turns take the best value, the opponent's the worst — it does not assume the opponent plays like Moka.
+3. It only overrides the policy's first choice if the search finds a move at least 0.05 better. After 30 ms it uses the deepest finished layer.
+
+Simulation happens only on `clone()` of the forward model (the clone reshuffles the hidden plantation order). A move takes about 14 ms on average on one CPU thread (limit: 100 ms). Nothing is carried between games.
 
 ## Results
 
-Win rates of the TA's starting checkpoint and of Moka v8, on seeds that were never used for training or for picking the candidate (1,000 games per opponent unless noted). Every pairing plays each seed twice with the seats swapped.
+Win rates on seeds never used for training or for picking the candidate; every pairing plays each seed twice with the seats swapped. 1,000 games per opponent unless noted.
 
-| Opponent | TA checkpoint | Moka v8 |
-|---|---:|---:|
-| TradeBuilding | 88.0% | 99.8% |
-| ActionValue | 90.0% | 99.4% |
-| SearchLite | 40.3% | 96.6% |
-| MCTS | 91.5% (200) | 98.4% |
-| Search | 32.5% (200) | 93.5% |
-| Random / Factory / ShippingRush | – | 99.9–100% |
-| Student proxy P6 (never trained against) | – | 80.2% |
+| Opponent | TA checkpoint | v8 (no search) | v8 + search | **Submitted (2 networks + search)** |
+|---|---:|---:|---:|---:|
+| ActionValue | 90.0% | 99.4% | 99.3% | 98.6% (500) |
+| SearchLite | 40.3% | 96.6% | 95.6% | 97.0% (500) |
+| Search | 32.5% (200) | 93.5% | 94.1% | 95.3% (500) |
+| MCTS | 91.5% (200) | 98.4% | 99.3% | – |
+| Student proxy P6 (never trained against) | – | 80.2–81.8% | 84.2–87.2% | 88.4–89.9% |
+| v6 (the version in ladders 1–3) | – | – | 77.0–79.3% | 80.7–81.0% |
+| Head-to-head | | | 59.2% vs v8 | 55.9% / 56.1% vs v8 + search |
 
-No timeouts and no illegal moves (limit: 0.1 s per move on one CPU thread).
+The "student proxies" are agents I trained from the TA checkpoint the way another student might (self-play only, rule bots, SearchLite, longer runs), to stand in for the real opponents I cannot see. P6 was kept out of every training run.
 
-The "student proxies" are agents I trained from the TA checkpoint the way another student might (self-play only, rule bots, SearchLite, longer runs), to stand in for the real opponents I cannot see. Moka v8 trained against P1–P5; P6 (self-play for 12M steps) was kept out of training to stand for a student Moka has never met.
+**These numbers did not carry over to the class ladder.** In ladder 4 the search version placed 11th of 19 (43.7%) and won about as many games against the same classmates as v6 had in ladder 3 (e.g. 1 vs 0, 8 vs 7.5, 15 vs 14 out of 50), although it beats v6 about 4 to 1 on my machine. All my test opponents come from the same lineage or are the TA's bots, so they shared Moka's habits and could not show its weaknesses (see below).
 
 ## Versions
 
@@ -42,57 +46,66 @@ A new version only replaces the old one if it beats it in 1,000 games on unseen 
 | v6 | Student proxies in the pool instead of our own past versions | 62.1% | Proxy P4 85.1% |
 | v7 | v6's pool combined with more self-play | 63.4% | Proxy P5 69.5% |
 | v8 | Same pool, twice as long (12M steps) | 65.8% | Proxy P6 80.2% |
+| v8 + search | Three-move search inside `act()` (S2) | 59.2% | Proxy P6 84.2% |
+| **Submitted** | Two networks averaged inside the same search (S4) | 55.9% | Proxy P6 88.4% |
+
+Tried and not adopted (each failed a criterion fixed before the measurement): a 20 ms search budget (S2), blending the TA's score heuristic into the leaf value (S3), v8 trained further at lr 2e-5 on its own (experiment 15: beat the search version 55.2% but dropped 4.6 points against v7), looking ahead to the end of a role phase when choosing roles (S5), and a PUCT tree search using 40 ms (S6).
 
 ## What I changed, and what I learned
 
-**Fine-tuning from the TA checkpoint went wrong first.** I resumed training at the original learning rate (3e-4) and the policy fell apart: KL jumped to 0.72 and the win rate against the starting checkpoint went *down*. The original run had already decayed its learning rate to zero, so restarting at 3e-4 was far too large a step. 1e-5 brought KL back to about 0.013.
+**Fine-tuning from the TA checkpoint went wrong first.** Resuming at the original learning rate (3e-4) broke the policy (KL 0.72); the original run had already decayed its rate to zero. 1e-5 brought KL back to about 0.013.
 
-**Mixed opponents instead of pure self-play.** Each game draws an opponent from a weighted pool: the current policy, the TA checkpoint, older Moka checkpoints, and the rule-based bots. Against SearchLite, the weakest matchup at the time, 6M more steps without it reached only 66.3%; with SearchLite in 10% of the games, 89.5%. Search and MCTS improved too although they were never in the pool.
+**Mixed opponents instead of pure self-play.** Each game draws an opponent from a weighted pool (current policy, TA checkpoint, older Moka checkpoints, rule bots, SearchLite, student proxies). With SearchLite in 10% of the games, the win rate against it went from 66.3% to 89.5%.
 
-**You get strongest against what you practice with.** An exploiter trained only against a frozen Moka v3 beat it 84%, while an agent of the same general strength beat it only 58.5%: v3 had a hole that a targeted opponent could find. Putting the exploiter into the pool closed most of it. But agents that kept practicing against our own lineage beat outside agents less than expected (Moka v5 beat the student proxies only 76–81%). A controlled experiment (same start, one variable) showed each variant was best against the kind of opponent it trained with, so I moved the pool toward student proxies and tested on a proxy that no version had seen. The same thing showed up with training length: 12M steps instead of 6M beat the previous version 65.8%, but against the unseen proxy P6 it stayed where it was (82.4% → 80.2%).
+**You get strongest against what you practice with.** An exploiter trained only against Moka v3 beat it 84%. Agents that kept practicing against our own lineage beat outside agents less than expected, and a controlled experiment showed each variant was best against the kind of opponent it trained with. Longer training (12M instead of 6M steps) beat the previous version 65.8% but did not move the unseen proxy P6 (82.4% → 80.2%).
 
-**Search inside `act()` did not survive outside opponents.** Moka uses about 1% of its time budget, so I tried policy rollouts at decision time. Against the same network they won 80%, but against ActionValue the win rate collapsed from 92% to 51%: the rollouts assumed the opponent plays like our own policy. I did not adopt it.
+**Search moved the number that training could not.** A first search (policy rollouts, S1) assumed the opponent plays like Moka and collapsed against ActionValue (92% → 51%). The second search (S2) takes the worst of the opponent's plausible moves instead: P6 went from 81.8% to 87.2%, mostly in the first-player seat. Averaging two networks (S4) raised it again to about 89%: experiment 15's network alone was lopsided (stronger head-to-head, weaker against v7), but averaged with v8 it gained everywhere.
 
-**Measuring was harder than training.** My first measurements used 50 games and I read a ±10-point swing as a real weakness. Two copies of the same weights scored 43% against each other, which turned out to be seat luck in the test script. Since then: a seat-swapped ladder, separate seed ranges for experiments and for final checks, and 1,000 games with a 95% interval before any decision. A 200-game result (57% for one candidate against P5) once looked like a weakness that 1,000 games did not confirm (69%). The game itself is not symmetric either: the first player starts with indigo and the second with corn, and almost every agent in the class ladder did 6–18 points worse as the first player.
+**My measurements were not the ladder.** After ladder 4 the TA shared per-agent statistics. Moka chose Captain with nothing to ship twice as often as the class (20.3% vs 11.0%), and the opponent took 47.1% of the shipping points in Moka's own Captain phases (class: 30.4%). Moka also produced the fewest goods of all 19 agents. My opponents shared these habits, so none of my tests could see them. A fix that looked ahead to the end of each role phase (S5) did not help: the same value network still judged the end of the phase.
 
-**The first move timed out.** On a single thread the first forward pass took 1.8 s. The agent now runs one dummy pass while loading, before the game starts.
+**Measuring was harder than training.** 50 games swing ±10 points; two copies of the same weights scored 43% because of seat luck in the test script; a 200-game result once looked like a weakness that 1,000 games did not confirm. Since then: seat-swapped ladders, a fresh seed range for every final check, 1,000 games with a 95% interval, and criteria written down before the measurement. The game is not symmetric: the first player starts with indigo, and almost every agent in the class did worse as the first player.
+
+**Timing.** On a single thread the first forward pass took 1.8 s (fixed with a dummy pass while loading). In the search, Python's garbage collector occasionally paused for 70 ms; it is now disabled only during the search. My laptop timed out sometimes under heavy load (8–12 games at once), the official machine never did (ladder 4: 0 timeouts for every agent).
+
+**Submission checks.** Ladders 2 and 3 ran v6 instead of the versions I meant to send: an old zip in my Downloads folder was uploaded. Since then I download every submission again from the course site and compare the weight hash.
 
 ## Files I wrote or changed
 
-- `my_agent/my_agent.py` — the submitted agent (`Moka`)
+- `my_agent/my_agent.py` — the submitted agent (`Moka`): two networks, three-move search
 - `training/train_moka.py` — copy of the TA's `train_ppo.py` with an opponent pool, past-checkpoint opponents, Search/MCTS opponents and `--init_ckpt` (changes marked `[Moka]`)
 - `training/export_entry.py` — turns a checkpoint into a ladder entry folder (weights saved as a `state_dict`)
-- `examples/study/` — scripts to replay and analyze recorded games (`habits.py` for seat, role and score patterns over many games, `role_timing.py` for wasted roles)
+- `examples/study/` — scripts to replay and analyze recorded games (`habits.py`, `role_timing.py`, `head_to_head.py`)
 - `docs/experiments/` — one note per experiment
 
 ## Reproducing Moka
 
-The trained weights are not in this repository until the course is over, so that other participants cannot train against Moka. Each version is one run of `training/train_moka.py` started from the previous version; the exact opponent pool, steps and learning rate of every run are in its experiment note.
+The trained weights are not in this repository, so that other participants cannot train against Moka. Each network is one run of `training/train_moka.py` started from the previous version; the exact opponent pool, steps and learning rate of every run are in its experiment note.
 
-| Version | Experiment | Starts from | Steps |
-|---|---|---|---:|
-| v1 | [03](docs/experiments/2026-11-07_03_mixed-opponents.md) | TA checkpoint | 3M |
-| v2 | [04](docs/experiments/2026-11-08_04_longer-and-past-self.md) | v1 | 3M |
-| v3 | [06](docs/experiments/2026-11-10_06_searchlite.md) | v2 | 6M |
-| v4 | [08](docs/experiments/2026-11-11_08_longer.md) | v3 | 6M |
-| v5 | [09](docs/experiments/2026-11-13_09_new_opponent_pool.md), [10](docs/experiments/2026-11-14_10_exploiter_round2.md) | v4 → E9a_60 → exploiter | 6M + 6M |
-| v6 | [11](docs/experiments/2026-11-17_11_student-proxies.md), [12](docs/experiments/2026-11-18_12_proxies-vs-selfplay.md) | v5 (proxies P1–P4 from the TA checkpoint) | 6M |
-| v7 | [13](docs/experiments/2026-11-21_13_combined-and-searchbots.md) | v6 | 6M |
-| v8 | [14](docs/experiments/2026-11-22_14_training-length.md) | v7 (proxy P5 added to the pool) | 12M |
+| Version | Experiment | Starts from | Steps | lr |
+|---|---|---|---:|---:|
+| v1 | [03](docs/experiments/2026-11-07_03_mixed-opponents.md) | TA checkpoint | 3M | 1e-5 |
+| v2 | [04](docs/experiments/2026-11-08_04_longer-and-past-self.md) | v1 | 3M | 1e-5 |
+| v3 | [06](docs/experiments/2026-11-10_06_searchlite.md) | v2 | 6M | 1e-5 |
+| v4 | [08](docs/experiments/2026-11-11_08_longer.md) | v3 | 6M | 1e-5 |
+| v5 | [09](docs/experiments/2026-11-13_09_new_opponent_pool.md), [10](docs/experiments/2026-11-14_10_exploiter_round2.md) | v4 → E9a_60 → exploiter | 6M + 6M | 1e-5 |
+| v6 | [11](docs/experiments/2026-11-17_11_student-proxies.md), [12](docs/experiments/2026-11-18_12_proxies-vs-selfplay.md) | v5 (proxies P1–P4 from the TA checkpoint) | 6M | 1e-5 |
+| v7 | [13](docs/experiments/2026-11-21_13_combined-and-searchbots.md) | v6 | 6M | 1e-5 |
+| v8 | [14](docs/experiments/2026-11-22_14_training-length.md) | v7 (proxy P5 added to the pool) | 12M | 1e-5 |
+| exp. 15 | [15](docs/experiments/2026-11-28_15_higher-lr.md) | v8 (same pool) | 6M | 2e-5 |
 
-All runs use `--lr 1e-5`, which decays linearly to 0. A checkpoint becomes an entry with:
+The learning rate decays linearly to 0. The submitted `weights.pt` is one `state_dict` that holds v8 under the prefix `n0.` and the experiment-15 network under `n1.` (see [S4](docs/experiments/2026-11-28_S4_ensemble.md)).
 
 ```bash
 pip install -e ".[rl]"
 python training/export_entry.py <run>/checkpoints/ckpt_final.pt <entry_folder> Moka
-python tools/validate_submission.py <entry_folder>/my_agent.py:Moka --track 2p --time-limit 0.1
+python tools/validate_submission.py my_agent/my_agent.py:Moka --track 2p --time-limit 0.1
 ```
 
 ## What I would try next
 
-- Search inside `act()` that does not assume the opponent plays like Moka: sample opponent moves from several networks (student proxies) and rule bots, and measure it only against opponents outside our own lineage.
-- A higher learning rate for long runs (the strongest proxy used twice Moka's rate), and comparing one long run with several restarted ones.
-- The first-player seat: most of the recent improvement came from the second seat.
+- **Fix the evaluation, not the search.** The value network decides every search, and it carries Moka's habits (low production, little shipping). Train the value head on outcomes of games against many different styles, or let the search's own choices become the policy's training target and repeat (search → train → search).
+- **Opponents with other styles.** All my proxies came from the TA checkpoint. Proxies trained to ship heavily, and search-based proxies, would have shown the Captain weakness before the ladder did.
+- **Use the time budget.** The official machine had room (0 timeouts); a stronger search needs a better evaluation first (S3, S6).
 
 ---
 
